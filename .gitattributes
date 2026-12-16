@@ -1,0 +1,9 @@
+* text=auto
+*.cs text eol=lf
+*.ps1 text eol=lf
+*.xaml text eol=lf
+*.md text eol=lf
+*.ico binary
+*.png binary
+# These two detector allowlists are SHA-256 checked at runtime.
+OpenRGB/*.json -text whitespace=cr-at-eol

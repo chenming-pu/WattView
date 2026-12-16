@@ -1,0 +1,107 @@
+using System;
+using System.IO;
+using System.Drawing;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Web.Script.Serialization;
+namespace Bedtime {
+internal static class Sound{
+    internal static int calls;
+    internal static void Restore(string id){calls++;if(id!="original")throw new Exception();}
+}
+internal static class Lights{
+    internal static int relights;
+    internal static bool boardFail;
+    internal static void BoardOn(){relights++;if(boardFail)throw new Exception();}
+    internal static bool fail;
+    internal static int calls;
+    internal static void Card(bool off){if(off)throw new Exception();calls++;if(fail)throw new Exception();}
+}
+internal static class Power{
+    internal static int wake,release;
+    internal static void Wake(){wake++;}
+    internal static void Release(Session s){release++;}
+}
+internal class Reading{
+    internal bool FC=true;
+    internal string GpuText="GPU   48 °C    41 W    风扇 0%";
+    internal string CpuText="沿用 FanControl 温控";
+    internal int Cpu=-1;
+}
+internal class Offline{
+    static int count;
+    static void Check(bool value,string info){
+        if(!value)throw new Exception(info);
+        count++;Console.WriteLine("PASS "+info);
+    }
+    static Session NewSession(){
+        return new Session{Token="mock",Original=Guid.NewGuid(),Copy=Guid.NewGuid(),Monitor=true,AudioId="original",GpuLight=true};
+    }
+    static void Main(){
+        Directory.CreateDirectory(Data.Root);
+        var o=new Options();
+        Check(o.Valid&&o.DarkScreen&&!o.AutoEnd&&!o.UseLimit&&!o.Mute,"default screen on for control, auto end and opt-ins off");
+        DateTime test=new DateTime(2026,12,15,22,50,0);
+        Check(o.EndTime(test)==DateTime.MaxValue,"no wake alarm by default");
+        o.AutoEnd=true;o.Hour=7;o.Minute=15;
+        Check(o.EndTime(test)==new DateTime(2026,12,16,7,15,0),"cross midnight");
+        Check(o.EndTime(test.Date)==new DateTime(2026,12,15,7,15,0),"same day");
+        Check(o.EndTime(test.Date.AddHours(7.25)).Day==16,"equal time rolls to next day");
+        o.Mode=2;o.Limit=true;
+        Check(!o.UseLimit&&!Face.Allow(4,o,false)&&!Face.Allow(5,o,false),"lights-only disables mute and power limit");
+        Check(!Face.Allow(9,o,true)&&Face.Allow(10,o,true),"only restore is enabled when running");
+        o.Mode=1;Check(o.UseLimit&&Face.Allow(5,o,false),"compute optional GPU limit");
+        o.Hour=24;Check(!o.Valid,"reject invalid clock");o.Hour=9;
+        Check(!Face.Allow(11,o,true)&&Face.Allow(11,o,false),"independent fan lighting test only when inactive");
+        for(int i=0;i<12;i++){
+            var r=Face.Rect(i);
+            Check(Face.Hit(new Point(r.Left+5,r.Top+6),o,false)==i,"hit target "+i);
+        }
+        o.AutoEnd=false;
+        Check(Face.Hit(new Point(330,440),o,false)==6,"disabled time editor");
+        Check(Face.Hit(new Point(2,2),o,false)==-1,"background does nothing");
+        var p=new ScreenPolicy();
+        Check(!p.ShouldBlackout(4000,3000),"screen action disabled");
+        p.Enabled=true;Check(!p.ShouldBlackout(5000,1400),"avoid blacking out while typing");
+        Check(p.ShouldBlackout(5000,1700),"initial idle");
+        p.Sent(5100);
+        Check(!p.ShouldBlackout(50000,30000),"no blind repeated screen commands");
+        p.Notify(0,5200);
+        Check(!p.ShouldBlackout(50000,30000),"asleep display stays off");
+        p.Notify(1,18000);p.Notify(1,18001);
+        Check(!p.ShouldBlackout(29000,40000),"wake grace period");
+        Check(!p.ShouldBlackout(35000,3000),"active user keeps screen");
+        Check(p.ShouldBlackout(41000,13000),"idle accidental wake reblanks");
+        p.Sent(41100);p.Notify(0,41200);p.Notify(1,45000);p.Enabled=false;
+        Check(!p.ShouldBlackout(99999,44000),"no commands after exit");
+        var s=NewSession();s.Save();
+        var saved=Data.Load<Session>(Data.Journal);
+        Check(saved.Copy==s.Copy&&saved.Original==s.Original&&saved.Title==s.Title,"power snapshot round trip");
+        Check(Session.Recover()&&Power.wake==1&&Power.release==1&&Sound.calls==1&&Lights.calls==1,"restore after simulated crash");
+        Check(Session.Recover()&&Power.wake==1&&Power.release==1,"recovery idempotent");
+        var a=NewSession();a.PowerDone=true;a.AudioId=null;a.Monitor=false;a.Save();
+        Check(Session.Recover()&&Power.release==1&&Power.wake==1&&Sound.calls==1&&Lights.calls==2,"lights only leaves plan, sound and monitor untouched");
+        Lights.fail=true;NewSession().Save();
+        Check(!Session.Recover()&&File.Exists(Data.Journal),"partial failures keep journal");
+        var b=Data.Load<Session>(Data.Journal);
+        Check(b.GpuLight&&b.PowerDone&&!b.Monitor&&b.AudioId==null,"pending actions recorded");
+        Lights.fail=false;Check(Session.Recover() && Power.release==2 && Power.wake==2 && Sound.calls==2 && Lights.calls==4,"retry only failed step");
+        var lamps=NewSession();lamps.PowerDone=true;lamps.Monitor=false;lamps.AudioId=null;
+        lamps.BoardLight=true;lamps.Save();Lights.boardFail=true;
+        Check(!Session.Recover() && Lights.relights==1 && Lights.calls==5,"failed board restore does not block GPU restore");
+        Check(Data.Load<Session>(Data.Journal).BoardLight,"pending fan restore saved");
+        Lights.boardFail=false;
+        Check(Session.Recover() && Lights.relights==2 && Lights.calls==5,"retry only the board lighting");
+        Check(Session.Recover() && Lights.relights==2,"do not relight twice");
+        var bad=NewSession();bad.Copy=bad.Original;bad.Save();
+        Check(!Session.Recover()&&Power.release==2,"no release when plan ids equal");
+        File.Delete(Data.Journal);
+        using(var bmp=new Bitmap(Face.W,Face.H))using(var g=Graphics.FromImage(bmp)){
+            Face.Draw(g,new Options(),new Reading(),-1,-1,false,"沿用风扇曲线，暂停 CPU 加速。退出后风扇灯和显卡灯切回白光。","进入假睡眠","Ctrl + Alt + F10");
+            Check(bmp.GetPixel(2,2).A==255 && bmp.GetPixel(310,560)!=bmp.GetPixel(2,2),"rendered visible colors");
+            bmp.Save(Path.Combine(Data.Root,"demo.png"));
+        }
+        Console.WriteLine("TOTAL "+count);
+    }
+}
+}
